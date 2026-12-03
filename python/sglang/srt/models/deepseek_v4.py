@@ -277,6 +277,11 @@ _FP8_WO_A_GEMM = envs.SGLANG_OPT_FP8_WO_A_GEMM.get()
 _FP8_WO_A_UE8M0 = _FP8_WO_A_GEMM and DEEPGEMM_SCALE_UE8M0
 
 
+# Rows past max_position_embeddings in the RoPE tables; covers the decode-ahead
+# (page size + speculative draft tokens) the req_to_token row reserves past context_len.
+_ROPE_TABLE_POSITION_HEADROOM = 4096
+
+
 def wo_a_fp8_gemm_enabled(quant_config: Optional[QuantizationConfig]) -> bool:
     """The fp8 wo_a absorb GEMM (DeepGEMM fp8_einsum, aiter mxscale) takes 128x128
     block scales only; any other layout dequantizes wo_a to bf16 at load."""
@@ -1151,9 +1156,18 @@ class MqaAttentionBase(nn.Module):
                 else 0
             )
         )
+        # The table is indexed by token position with no clamp (freqs_cis and the
+        # flashmla_mega cos/sin cache). Speculative verify places draft tokens at
+        # seq_len .. seq_len + num_draft_tokens - 1, and the req_to_token row holds
+        # decode-ahead slots past context_len, so a request decoding up to
+        # context_len == max_position_embeddings reads rows past the end of a table
+        # of exactly max_position_embeddings rows (CUDA MMU fault in
+        # fused_norm_rope_attn_rope_cast_fwd). Extra rows only extend the table:
+        # the frequencies depend on original_seq_len, not seqlen, so rows below
+        # max_position_embeddings are unchanged.
         self.rope_kwargs = dict(
             dim=self.qk_rope_head_dim,
-            seqlen=config.max_position_embeddings,
+            seqlen=config.max_position_embeddings + _ROPE_TABLE_POSITION_HEADROOM,
             original_seq_len=original_seq_len,
             base=self.rope_base,
             factor=scaling.get("factor", 1.0),
