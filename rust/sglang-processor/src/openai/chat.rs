@@ -487,6 +487,17 @@ pub fn lower_chat(
     }
     let mut request: ChatRequest =
         serde_json::from_value(Value::Object(raw)).map_err(|_| Unsupported("unparsed_request"))?;
+    // `map_deepseek_prefix_completion`: a final assistant message carrying
+    // `prefix: true` spells `continue_final_message`, which `render` and the
+    // engine both read, so the typed flag must agree.
+    if !request.continue_final_message
+        && let Some(last) = request.messages.last()
+    {
+        request.continue_final_message = last["prefix"] == Value::Bool(true)
+            && last["role"]
+                .as_str()
+                .is_some_and(|role| role.eq_ignore_ascii_case("assistant"));
+    }
     validate(&request, settings, model)?;
     if request.logprobs && tokenizer.is_none() {
         return Err(Unsupported("no_tokenizer"));

@@ -6,7 +6,9 @@ use dynamo_renderer::kimi_k3::KimiK3Formatter;
 use dynamo_renderer::{OAIChatLikeRequest, OAIPromptFormatter, RenderedPrompt};
 use serde_json::{Map, Value, json};
 
-use super::pydantic_dump::{engine_message, pydantic_bool, tool_arguments};
+use super::pydantic_dump::{
+    continues_final_message, engine_message, pydantic_bool, tool_arguments,
+};
 use super::schema_types::normalize_json_schema_types;
 use crate::render::RenderError;
 use crate::render::reasoning::{requested_effort, requested_thinking};
@@ -74,6 +76,8 @@ fn render_messages(
     defaults: &HashMap<String, Value>,
     mut images: Option<&mut Vec<String>>,
 ) -> Result<(RenderedPrompt, String), RenderError> {
+    // Read before `messages` is taken out of the request.
+    let continuing = continues_final_message(&request)?;
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
@@ -84,9 +88,7 @@ fn render_messages(
     let request = &request;
     // `_handle_last_assistant_message`, which K3 runs only to continue the turn.
     let mut prefix = String::new();
-    if request
-        .get("continue_final_message")
-        .map_or(Ok(false), pydantic_bool)?
+    if continuing
         && let Some(last) = messages.last().filter(|m| m["role"] == "assistant")
         && let Some(content) = last["content"].as_str()
     {
