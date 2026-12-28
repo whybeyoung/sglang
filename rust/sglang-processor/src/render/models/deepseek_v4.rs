@@ -203,6 +203,15 @@ pub(crate) fn render(
     }
     pre_normalize(&mut body, thinking, continue_final)?;
     body.insert("model".into(), model_name(v41).into());
+    if body
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| tools.iter().any(is_deferred))
+    {
+        // recipe validates deferred tools too; the chat form leaves them out.
+        convert(tools_only(&body))?;
+        load_deferred_tools(&mut body)?;
+    }
     if budget.is_some() {
         body.insert("reasoning_effort".into(), BUDGET_TIER.into());
     } else if let Some(effort) = effort {
@@ -569,6 +578,150 @@ fn pre_normalize(
     Ok(())
 }
 
+const ALL_DEFERRED_ERROR: &str =
+    "tools: at least one tool must have defer_loading=false. All tools cannot be deferred.";
+
+fn is_deferred(tool: &Value) -> bool {
+    match tool["function"].get("defer_loading") {
+        Some(Value::Bool(defer)) => *defer,
+        _ => tool.get("defer_loading").and_then(Value::as_bool) == Some(true),
+    }
+}
+
+/// `deepseek_recipe_renderer._tools_only`: the body's tools in a request of
+/// their own, for recipe to validate.
+fn tools_only(body: &Map<String, Value>) -> Map<String, Value> {
+    let mut request: Map<String, Value> = ["model", "thinking", "tools", "tool_choice"]
+        .into_iter()
+        .filter_map(|key| Some((key.to_owned(), body.get(key)?.clone())))
+        .collect();
+    request.insert("messages".into(), json!([{"role": "user", "content": ""}]));
+    request
+}
+
+fn is_reference(part: &Value) -> bool {
+    part["type"] == "tool_reference"
+}
+
+fn content_parts(content: Value) -> Vec<Value> {
+    match content {
+        Value::Array(parts) => parts,
+        Value::String(text) => vec![json!({"type": "text", "text": text})],
+        _ => vec![json!({"type": "text", "text": ""})],
+    }
+}
+
+/// `deepseek_recipe_renderer._load_deferred_tools`: deferred tools as recipe's
+/// Messages conversion loads them, in the chat form its Chat Completions
+/// adapter reads. A deferred tool is left out of `tools`, and a tool message's
+/// `tool_reference` parts become the tool names as text followed, before the
+/// next assistant turn, by a system message declaring the referenced deferred
+/// tools. A tool loads once; the adapter refuses a second declaration. Tool
+/// messages for one call, split around their references, are joined.
+fn load_deferred_tools(body: &mut Map<String, Value>) -> Result<(), String> {
+    let tools = match body.get("tools") {
+        Some(Value::Array(tools)) => tools.clone(),
+        _ => Vec::new(),
+    };
+    let name_of = |tool: &Value| tool["function"]["name"].as_str().map(str::to_owned);
+    let deferred: Vec<(String, Value)> = tools
+        .iter()
+        .filter(|tool| is_deferred(tool))
+        .filter_map(|tool| Some((name_of(tool)?, tool.clone())))
+        .collect();
+    if !deferred.is_empty() {
+        let kept: Vec<Value> = tools.iter().filter(|t| !is_deferred(t)).cloned().collect();
+        if kept.is_empty() {
+            return Err(ALL_DEFERRED_ERROR.into());
+        }
+        body.insert("tools".into(), kept.into());
+    }
+    let known: Vec<String> = tools.iter().filter_map(name_of).collect();
+    let Some(Value::Array(messages)) = body.get_mut("messages") else {
+        return Err("messages must be an array".into());
+    };
+    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+    let mut pending: Vec<String> = Vec::new();
+    let mut loaded: Vec<String> = Vec::new();
+    // The last message, while it is a tool message: whether it had references.
+    let mut joinable: Option<bool> = None;
+    let flush = |out: &mut Vec<Value>, pending: &mut Vec<String>, loaded: &mut Vec<String>| {
+        if pending.is_empty() {
+            return;
+        }
+        let declared: Vec<Value> = pending
+            .iter()
+            .filter_map(|name| deferred.iter().find(|(n, _)| n == name))
+            .map(|(_, tool)| {
+                let mut tool = tool.clone();
+                if let Some(tool) = tool.as_object_mut() {
+                    tool.remove("defer_loading");
+                }
+                if let Some(function) = tool["function"].as_object_mut() {
+                    function.remove("defer_loading");
+                }
+                tool
+            })
+            .collect();
+        out.push(json!({"role": "system", "content": "", "tools": declared}));
+        loaded.append(pending);
+    };
+    for mut message in std::mem::take(messages) {
+        if message["role"] == "assistant" {
+            flush(&mut out, &mut pending, &mut loaded);
+        }
+        let is_tool = message["role"] == "tool";
+        let references = is_tool
+            && message["content"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(is_reference));
+        if references {
+            let mut parts = Vec::new();
+            for part in content_parts(message["content"].take()) {
+                if !is_reference(&part) {
+                    parts.push(part);
+                    continue;
+                }
+                let name = part
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .or_else(|| part.get("tool_name").and_then(Value::as_str))
+                    .ok_or("tool_reference requires name")?
+                    .to_owned();
+                if !known.is_empty() && !known.contains(&name) {
+                    return Err(format!(
+                        "tool reference '{name}' not found in available tools"
+                    ));
+                }
+                parts.push(json!({"type": "text", "text": name}));
+                let is_deferred = deferred.iter().any(|(n, _)| *n == name);
+                if is_deferred && !loaded.contains(&name) && !pending.contains(&name) {
+                    pending.push(name);
+                }
+            }
+            message["content"] = parts.into();
+        }
+        if is_tool
+            && let Some(previous_references) = joinable
+            && (references || previous_references)
+            && let Some(previous) = out.last_mut()
+            && previous.get("tool_call_id").is_some()
+            && previous["tool_call_id"] == message["tool_call_id"]
+        {
+            let mut joined = content_parts(previous["content"].take());
+            joined.extend(content_parts(message["content"].take()));
+            previous["content"] = joined.into();
+            joinable = Some(true);
+            continue;
+        }
+        joinable = is_tool.then_some(references);
+        out.push(message);
+    }
+    flush(&mut out, &mut pending, &mut loaded);
+    *messages = out;
+    Ok(())
+}
+
 /// The prompt split at its special tokens; plain text never parses control tokens.
 fn segments(prompt: &str, special_ranges: &[Range<usize>]) -> Vec<RenderedSegment> {
     let mut segments = Vec::with_capacity(special_ranges.len() * 2 + 1);
@@ -682,5 +835,83 @@ mod tests {
         tokenizer.enable_fastokens().unwrap();
         assert!(matches!(tokenizer.fast_plain, FastPlain::Enabled(_)));
         assert_eq!(tokenizer.encode(&prompt).unwrap(), reference);
+    }
+}
+
+#[cfg(test)]
+mod deferred_tools_tests {
+    use super::*;
+
+    fn tool(name: &str, defer: bool) -> Value {
+        let mut tool = json!({"type": "function", "function": {
+            "name": name, "parameters": {"type": "object", "properties": {}}}});
+        if defer {
+            tool["defer_loading"] = true.into();
+            tool["function"]["defer_loading"] = true.into();
+        }
+        tool
+    }
+
+    fn call(id: &str) -> Value {
+        json!({"role": "assistant", "content": "", "tool_calls": [{"id": id, "type": "function",
+            "function": {"name": "search", "arguments": "{}"}}]})
+    }
+
+    #[test]
+    fn references_load_deferred_tools_before_the_next_assistant_turn() {
+        let mut body = json!({
+            "tools": [tool("search", false), tool("weather", true), tool("time", true)],
+            "messages": [
+                {"role": "user", "content": "go"},
+                call("a"),
+                // The router's split of one tool_result around its references.
+                {"role": "tool", "tool_call_id": "a",
+                 "content": [{"type": "tool_reference", "name": "weather"}]},
+                {"role": "tool", "tool_call_id": "a", "content": "mid"},
+                {"role": "tool", "tool_call_id": "a",
+                 "content": [{"type": "tool_reference", "name": "time"}]},
+                {"role": "user", "content": "now call it"},
+                call("b"),
+                {"role": "tool", "tool_call_id": "b",
+                 "content": [{"type": "tool_reference", "name": "weather"}]},
+            ],
+        });
+        let body = body.as_object_mut().unwrap();
+        load_deferred_tools(body).unwrap();
+        assert_eq!(body["tools"], json!([tool("search", false)]));
+        let text = |t: &str| json!({"type": "text", "text": t});
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "user", "content": "go"},
+                call("a"),
+                {"role": "tool", "tool_call_id": "a",
+                 "content": [text("weather"), text("mid"), text("time")]},
+                {"role": "user", "content": "now call it"},
+                {"role": "system", "content": "",
+                 "tools": [tool("weather", false), tool("time", false)]},
+                call("b"),
+                // Already loaded: the adapter refuses a second declaration.
+                {"role": "tool", "tool_call_id": "b", "content": [text("weather")]},
+            ])
+        );
+    }
+
+    #[test]
+    fn deferred_tool_errors_match_recipe_messages() {
+        let mut all = json!({"tools": [tool("weather", true)],
+                             "messages": [{"role": "user", "content": "go"}]});
+        assert_eq!(
+            load_deferred_tools(all.as_object_mut().unwrap()),
+            Err(ALL_DEFERRED_ERROR.into())
+        );
+        let mut unknown = json!({"tools": [tool("search", false)], "messages": [
+            {"role": "user", "content": "go"}, call("a"),
+            {"role": "tool", "tool_call_id": "a",
+             "content": [{"type": "tool_reference", "name": "nope"}]}]});
+        assert_eq!(
+            load_deferred_tools(unknown.as_object_mut().unwrap()),
+            Err("tool reference 'nope' not found in available tools".into())
+        );
     }
 }

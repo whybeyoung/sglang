@@ -123,6 +123,113 @@ def pre_normalize(body: dict[str, Any]) -> dict[str, Any]:
     return request
 
 
+ALL_DEFERRED_ERROR = (
+    "tools: at least one tool must have defer_loading=false. "
+    "All tools cannot be deferred."
+)
+
+
+def _is_deferred(tool: dict[str, Any]) -> bool:
+    return bool(tool["function"].get("defer_loading", tool.get("defer_loading")))
+
+
+def _load_deferred_tools(
+    request: dict[str, Any], messages: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Deferred tools as recipe's Messages conversion loads them, in the chat
+    form its Chat Completions adapter reads: a deferred tool is left out of
+    `tools`, and a tool message's `tool_reference` parts become the tool names
+    as text followed, before the next assistant turn, by a system message
+    declaring the referenced deferred tools. A tool loads once; the adapter
+    refuses a second declaration. Tool messages for one call, split around
+    their references, are joined."""
+    tools = request.get("tools") or []
+    deferred = {tool["function"]["name"]: tool for tool in tools if _is_deferred(tool)}
+    if deferred:
+        kept = [tool for tool in tools if not _is_deferred(tool)]
+        if not kept:
+            raise ValueError(ALL_DEFERRED_ERROR)
+        request["tools"] = kept
+    known = {tool["function"]["name"] for tool in tools}
+    out: list[dict[str, Any]] = []
+    pending: list[str] = []
+    loaded: set[str] = set()
+    joinable = None
+
+    def flush() -> None:
+        if pending:
+            declared = []
+            for name in pending:
+                tool = copy.deepcopy(deferred[name])
+                tool.pop("defer_loading", None)
+                tool["function"].pop("defer_loading", None)
+                declared.append(tool)
+            out.append({"role": "system", "content": "", "tools": declared})
+            loaded.update(pending)
+            pending.clear()
+
+    for message in messages:
+        if message["role"] == "assistant":
+            flush()
+        content = message.get("content")
+        references = (
+            message["role"] == "tool"
+            and isinstance(content, list)
+            and any(_is_reference(part) for part in content)
+        )
+        if references:
+            parts = []
+            for part in content:
+                if not _is_reference(part):
+                    parts.append(part)
+                    continue
+                name = part.get("name") or part.get("tool_name")
+                if known and name not in known:
+                    raise ValueError(
+                        f"tool reference {name!r} not found in available tools"
+                    )
+                parts.append({"type": "text", "text": name})
+                if name in deferred and name not in loaded and name not in pending:
+                    pending.append(name)
+            message = {**message, "content": parts}
+        call_id = message.get("tool_call_id") if message["role"] == "tool" else None
+        if (
+            call_id is not None
+            and joinable is not None
+            and (references or joinable[1])
+            and joinable[0]["tool_call_id"] == call_id
+        ):
+            previous = joinable[0]
+            previous["content"] = _parts(previous["content"]) + _parts(
+                message["content"]
+            )
+            joinable = (previous, True)
+            continue
+        out.append(message)
+        joinable = (message, references) if call_id is not None else None
+    flush()
+    return out
+
+
+def _tools_only(request: dict[str, Any]) -> dict[str, Any]:
+    """`request`'s tools in a request of their own, for recipe to validate."""
+    return {
+        key: value
+        for key, value in request.items()
+        if key in ("model", "thinking", "tools", "tool_choice")
+    } | {"messages": [{"role": "user", "content": ""}]}
+
+
+def _is_reference(part: Any) -> bool:
+    return isinstance(part, dict) and part.get("type") == "tool_reference"
+
+
+def _parts(content: Any) -> list[Any]:
+    if isinstance(content, list):
+        return content
+    return [{"type": "text", "text": content or ""}]
+
+
 def loaded_tools(conversation: Any) -> list[Any]:
     """The tools the model can call after `conversation`'s history: those it does
     not defer and the deferred ones a system message has loaded."""
@@ -249,6 +356,16 @@ class DeepSeekRecipe:
         Pass the same `effort_budget` to `encode_conversation`."""
         recipe = load_deepseek_recipe()
         normalized = pre_normalize(body)
+        if any(_is_deferred(tool) for tool in normalized.get("tools") or []):
+            # recipe validates deferred tools too; the chat form leaves them out.
+            self._converted(
+                recipe.ChatCompletionRequest,
+                _tools_only(normalized),
+                self._options,
+            )
+            normalized["messages"] = _load_deferred_tools(
+                normalized, normalized["messages"]
+            )
         if effort_budget is not None:
             normalized["reasoning_effort"] = BUDGET_TIER
         return self._converted(
